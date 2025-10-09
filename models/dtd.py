@@ -1,6 +1,5 @@
 import os
-import fix_imports  # Apply import fixes
-import cv2
+from . import fix_imports  # Apply import fixesimport cv2
 import lmdb
 import torch
 import jpegio
