@@ -4,6 +4,12 @@ Document Tampering Detection using DTD model
 """
 import gradio as gr
 import numpy as np
+
+# Import all classes needed by checkpoints (must be in __main__ namespace)
+from models.swins import *
+from models.fph import *
+from models.dtd import *
+
 from inference import DTDPredictor
 
 # Initialize predictor
