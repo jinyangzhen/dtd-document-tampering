@@ -153,10 +153,75 @@ class DTDPredictor:
 
         return qt.astype(int)
 
+    def crop_image(self, img, dct, crop_size=512):
+        """
+        Crop image and DCT into 512x512 patches WITHOUT resize
+        Preserves Block Artifact Grids (BAGs)
+        """
+        h, w = img.shape[:2]
+        h_grids = h // crop_size
+        w_grids = w // crop_size
+
+        crops = []
+        positions = []
+
+        # Regular grid
+        for h_idx in range(h_grids):
+            for w_idx in range(w_grids):
+                y1 = h_idx * crop_size
+                x1 = w_idx * crop_size
+                y2 = y1 + crop_size
+                x2 = x1 + crop_size
+
+                crops.append({
+                    'img': img[y1:y2, x1:x2],
+                    'dct': dct[y1:y2, x1:x2]
+                })
+                positions.append((y1, x1, y2, x2))
+
+        # Right edge (overlapping)
+        if w % crop_size != 0:
+            for h_idx in range(h_grids):
+                y1 = h_idx * crop_size
+                y2 = y1 + crop_size
+                x1 = w - crop_size
+                x2 = w
+
+                crops.append({
+                    'img': img[y1:y2, x1:x2],
+                    'dct': dct[y1:y2, x1:x2]
+                })
+                positions.append((y1, x1, y2, x2))
+
+        # Bottom edge (overlapping)
+        if h % crop_size != 0:
+            for w_idx in range(w_grids):
+                x1 = w_idx * crop_size
+                x2 = x1 + crop_size
+                y1 = h - crop_size
+                y2 = h
+
+                crops.append({
+                    'img': img[y1:y2, x1:x2],
+                    'dct': dct[y1:y2, x1:x2]
+                })
+                positions.append((y1, x1, y2, x2))
+
+        # Bottom-right corner (overlapping)
+        if w % crop_size != 0 and h % crop_size != 0:
+            crops.append({
+                'img': img[h-crop_size:h, w-crop_size:w],
+                'dct': dct[h-crop_size:h, w-crop_size:w]
+            })
+            positions.append((h-crop_size, w-crop_size, h, w))
+
+        return crops, positions, h_grids, w_grids
+
     @torch.no_grad()
     def predict(self, image_path, quality=90):
         """
         Predict tampering mask for input image
+        Uses patch-based processing WITHOUT resize to preserve BAGs
 
         Args:
             image_path: Path to input JPEG image
@@ -173,58 +238,74 @@ class DTDPredictor:
         im_orig_np = np.array(im_orig)
         orig_h, orig_w = im_orig_np.shape[:2]
 
-        # Resize to 512x512 for model (DTD expects this size)
-        im_512 = im_orig.resize((512, 512), Image.BILINEAR)
+        # Align to 8x8 grid to preserve JPEG block structure
+        h_aligned = (orig_h // 8) * 8
+        w_aligned = (orig_w // 8) * 8
 
-        # Save resized image temporarily for DCT extraction
+        # Pad if too small
+        if h_aligned < 512 or w_aligned < 512:
+            pad_h = max(512 - h_aligned, 0)
+            pad_w = max(512 - w_aligned, 0)
+            im_orig_np = np.pad(im_orig_np, ((0, pad_h), (0, pad_w), (0, 0)),
+                               'constant', constant_values=255)
+            h_aligned = (im_orig_np.shape[0] // 8) * 8
+            w_aligned = (im_orig_np.shape[1] // 8) * 8
+
+        img_aligned = im_orig_np[:h_aligned, :w_aligned]
+
+        # Extract DCT from aligned image
         with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
-            im_512.save(tmp, 'JPEG', quality=quality)
+            Image.fromarray(img_aligned).save(tmp, 'JPEG', quality=quality)
             tmp_path = tmp.name
 
         try:
-            # Extract DCT coefficients from 512x512 image
             dct, qt = self.extract_dct(tmp_path, quality)
         finally:
             os.unlink(tmp_path)
 
-        # Ensure DCT is exactly 512x512
-        if dct.shape != (512, 512):
-            # Pad or crop to 512x512
-            dct_512 = np.zeros((512, 512), dtype=dct.dtype)
-            h, w = min(dct.shape[0], 512), min(dct.shape[1], 512)
-            dct_512[:h, :w] = dct[:h, :w]
-            dct = dct_512
+        dct_aligned = dct[:h_aligned, :w_aligned]
 
-        # Prepare inputs
-        # Image (512x512)
-        im_tensor = self.transform(im_512).unsqueeze(0).to(self.device)
+        # Crop into 512x512 patches
+        crops, positions, h_grids, w_grids = self.crop_image(img_aligned, dct_aligned)
 
-        # DCT coefficients (clip to [0, 20] and convert to integer indices for embedding)
-        # Shape should be [B, H, W] for embedding layer
-        dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20).astype(np.int64)).unsqueeze(0).long().to(self.device)
+        # Process each patch
+        full_mask = np.zeros((h_aligned, w_aligned), dtype=np.float32)
+        count_map = np.zeros((h_aligned, w_aligned), dtype=np.int32)
 
-        # Quantization table - use actual QT values reshaped to [B, 1, 8, 8]
-        # This matches the working infer_doctamper.py implementation
-        qt_flat = qt.flatten()[:64]  # Get first 64 values from QT
-        qt_tensor = torch.LongTensor(qt_flat).unsqueeze(0).to(self.device)
-        qt_tensor = qt_tensor.reshape(1, 1, 8, 8)  # Reshape to [B, 1, 8, 8]
+        for crop, (y1, x1, y2, x2) in zip(crops, positions):
+            # Prepare inputs
+            img_pil = Image.fromarray(crop['img'])
+            img_tensor = self.transform(img_pil).unsqueeze(0).to(self.device)
 
-        # Forward pass
-        output = self.model(im_tensor, dct_tensor, qt_tensor)
+            dct_tensor = torch.from_numpy(
+                np.clip(np.abs(crop['dct']), 0, 20).astype(np.int64)
+            ).unsqueeze(0).long().to(self.device)
 
-        # Get prediction mask (512x512)
-        pred_mask = output.argmax(1).squeeze().cpu().numpy()
+            qt_flat = qt.flatten()[:64]
+            qt_tensor = torch.LongTensor(qt_flat).unsqueeze(0).to(self.device)
+            qt_tensor = qt_tensor.reshape(1, 1, 8, 8)
 
-        # Resize mask back to original size
-        pred_mask_resized = cv2.resize(pred_mask.astype(np.uint8), (orig_w, orig_h),
-                                       interpolation=cv2.INTER_NEAREST)
+            # Forward pass
+            output = self.model(img_tensor, dct_tensor, qt_tensor)
+            pred_mask = output.argmax(1).squeeze().cpu().numpy()
 
-        # Create heatmap overlay on original size
-        heatmap = self.create_heatmap(im_orig_np, pred_mask_resized)
+            # Accumulate predictions (averaging overlapping regions)
+            full_mask[y1:y2, x1:x2] += pred_mask
+            count_map[y1:y2, x1:x2] += 1
+
+        # Average overlapping regions
+        full_mask = full_mask / np.maximum(count_map, 1)
+        final_mask = (full_mask > 0.5).astype(np.uint8)
+
+        # Crop back to original size
+        final_mask = final_mask[:orig_h, :orig_w]
+
+        # Create heatmap overlay
+        heatmap = self.create_heatmap(im_orig_np[:orig_h, :orig_w], final_mask)
 
         return {
-            'original': im_orig_np,
-            'mask': (pred_mask_resized * 255).astype(np.uint8),
+            'original': im_orig_np[:orig_h, :orig_w],
+            'mask': (final_mask * 255).astype(np.uint8),
             'heatmap': heatmap
         }
 
