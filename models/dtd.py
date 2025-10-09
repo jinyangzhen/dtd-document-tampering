@@ -1,8 +1,9 @@
 import os
-from . import fix_imports  # Apply import fixesimport cv2
+from . import fix_imports  # Apply import fixes
+import cv2
 import lmdb
 import torch
-import jpegio
+# import jpegio  # Removed - using scipy instead
 import numpy as np
 import torch.nn as nn
 import gc
@@ -23,10 +24,10 @@ from torch.cuda.amp import autocast
 import segmentation_models_pytorch as smp
 from torch.utils.data import Dataset, DataLoader
 from torch.cuda.amp import autocast, GradScaler#need pytorch>1.6
-from losses import DiceLoss,FocalLoss,SoftCrossEntropyLoss,LovaszLoss
-from fph import FPH
+# from losses import DiceLoss,FocalLoss,SoftCrossEntropyLoss,LovaszLoss  # Only needed for training
+from models.fph import FPH
 import albumentations as A
-from swins import *
+from models.swins import *
 from albumentations.pytorch import ToTensorV2
 import torchvision
 import torch.nn.functional as F
@@ -309,10 +310,16 @@ class DTD(SegmentationModel):
         super().__init__()
         # Load models with proper device mapping
         import os
+        import sys
+        # Create module alias for loading old checkpoints
+        sys.modules['dtd'] = sys.modules['models.dtd']
+        sys.modules['fph'] = sys.modules['models.fph']
+        sys.modules['swins'] = sys.modules['models.swins']
+
         model_dir = os.path.dirname(os.path.abspath(__file__))
-        vph_path = os.path.join(model_dir, '..', 'pths', 'vph_imagenet.pt')
-        swin_path = os.path.join(model_dir, '..', 'pths', 'swin_imagenet.pt')
-        
+        vph_path = os.path.join(model_dir, '..', 'checkpoints', 'vph_imagenet.pt')
+        swin_path = os.path.join(model_dir, '..', 'checkpoints', 'swin_imagenet.pt')
+
         if device == 'mps':
             self.vph = torch.load(vph_path, map_location=torch.device('cpu'))
             self.swin = torch.load(swin_path, map_location=torch.device('cpu'))
