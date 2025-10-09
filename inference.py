@@ -80,32 +80,29 @@ class DTDPredictor:
 
         print('Model loaded successfully!')
 
-    def extract_dct(self, image_path, quality=90):
+    def extract_dct(self, image_array, quality=90):
         """
         Extract DCT coefficients using scipy (alternative to jpegio)
         Uses Y channel from YCbCr like actual JPEG compression
 
+        NOTE: This extracts UNQUANTIZED DCT from raw image data,
+        which differs from jpegio that reads quantized DCT from JPEG files.
+        The model was trained on quantized coefficients, so results may vary.
+
         Args:
-            image_path: Path to image
+            image_array: RGB image as numpy array
             quality: JPEG quality (used for QT approximation)
 
         Returns:
             DCT coefficients and quantization table
         """
-        # Load image as RGB
-        im = Image.open(image_path).convert('RGB')
-        im_np = np.array(im)
-
         # Convert RGB to YCbCr and extract Y channel (luminance)
         # This matches what JPEG compression does
-        im_ycbcr = cv2.cvtColor(im_np, cv2.COLOR_RGB2YCrCb)
+        im_ycbcr = cv2.cvtColor(image_array, cv2.COLOR_RGB2YCrCb)
         y_channel = im_ycbcr[:, :, 0].astype(np.float32) - 128  # Center around 0
 
-        # Apply 2D DCT in 8x8 blocks (align to 8x8 grid)
+        # Apply 2D DCT in 8x8 blocks
         h, w = y_channel.shape
-        h = (h // 8) * 8
-        w = (w // 8) * 8
-        y_channel = y_channel[:h, :w]
 
         # Compute DCT for each 8x8 block
         dct_coeffs = np.zeros_like(y_channel)
@@ -233,36 +230,31 @@ class DTDPredictor:
                 - mask: Binary tampering mask (numpy array)
                 - heatmap: Colorized heatmap overlay
         """
-        # Load original image
+        # Load original image and save original dimensions
         im_orig = Image.open(image_path).convert('RGB')
         im_orig_np = np.array(im_orig)
-        orig_h, orig_w = im_orig_np.shape[:2]
+        true_orig_h, true_orig_w = im_orig_np.shape[:2]
 
         # Align to 8x8 grid to preserve JPEG block structure
-        h_aligned = (orig_h // 8) * 8
-        w_aligned = (orig_w // 8) * 8
+        h_aligned = (true_orig_h // 8) * 8
+        w_aligned = (true_orig_w // 8) * 8
 
-        # Pad if too small
+        # Pad if too small (for processing only)
+        img_to_process = im_orig_np.copy()
         if h_aligned < 512 or w_aligned < 512:
             pad_h = max(512 - h_aligned, 0)
             pad_w = max(512 - w_aligned, 0)
-            im_orig_np = np.pad(im_orig_np, ((0, pad_h), (0, pad_w), (0, 0)),
-                               'constant', constant_values=255)
-            h_aligned = (im_orig_np.shape[0] // 8) * 8
-            w_aligned = (im_orig_np.shape[1] // 8) * 8
+            img_to_process = np.pad(img_to_process, ((0, pad_h), (0, pad_w), (0, 0)),
+                                    'constant', constant_values=255)
+            h_aligned = (img_to_process.shape[0] // 8) * 8
+            w_aligned = (img_to_process.shape[1] // 8) * 8
 
-        img_aligned = im_orig_np[:h_aligned, :w_aligned]
+        img_aligned = img_to_process[:h_aligned, :w_aligned]
 
-        # Extract DCT from aligned image
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
-            Image.fromarray(img_aligned).save(tmp, 'JPEG', quality=quality)
-            tmp_path = tmp.name
+        # Extract DCT from raw aligned image (NO JPEG save/load!)
+        dct, qt = self.extract_dct(img_aligned, quality)
 
-        try:
-            dct, qt = self.extract_dct(tmp_path, quality)
-        finally:
-            os.unlink(tmp_path)
-
+        # Ensure dimensions match
         dct_aligned = dct[:h_aligned, :w_aligned]
 
         # Crop into 512x512 patches
@@ -297,14 +289,14 @@ class DTDPredictor:
         full_mask = full_mask / np.maximum(count_map, 1)
         final_mask = (full_mask > 0.5).astype(np.uint8)
 
-        # Crop back to original size
-        final_mask = final_mask[:orig_h, :orig_w]
+        # Crop back to TRUE original size (before any padding)
+        final_mask = final_mask[:true_orig_h, :true_orig_w]
 
-        # Create heatmap overlay
-        heatmap = self.create_heatmap(im_orig_np[:orig_h, :orig_w], final_mask)
+        # Create heatmap overlay with original image (no padding)
+        heatmap = self.create_heatmap(im_orig_np, final_mask)
 
         return {
-            'original': im_orig_np[:orig_h, :orig_w],
+            'original': im_orig_np,
             'mask': (final_mask * 255).astype(np.uint8),
             'heatmap': heatmap
         }
