@@ -12,11 +12,16 @@ import pickle
 import tempfile
 from PIL import Image
 from scipy.fftpack import dct
-from models import fix_imports  # Apply compatibility fixes
-from models import patch_gelu
-from models import patch_droppath
-from models.dtd import seg_dtd
 import torchvision.transforms as transforms
+
+# Add models directory to path to avoid circular imports
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'models'))
+
+# Import compatibility fixes and model
+import fix_imports
+import patch_gelu
+import patch_droppath
+from dtd import seg_dtd
 
 class DTDPredictor:
     def __init__(self, checkpoint_path='checkpoints/dtd_doctamper.pth', device='cpu'):
@@ -157,16 +162,36 @@ class DTDPredictor:
                 - mask: Binary tampering mask (numpy array)
                 - heatmap: Colorized heatmap overlay
         """
-        # Load image
-        im = Image.open(image_path).convert('RGB')
-        im_np = np.array(im)
+        # Load original image
+        im_orig = Image.open(image_path).convert('RGB')
+        im_orig_np = np.array(im_orig)
+        orig_h, orig_w = im_orig_np.shape[:2]
 
-        # Extract DCT coefficients
-        dct, qt = self.extract_dct(image_path, quality)
+        # Resize to 512x512 for model (DTD expects this size)
+        im_512 = im_orig.resize((512, 512), Image.BILINEAR)
+
+        # Save resized image temporarily for DCT extraction
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
+            im_512.save(tmp, 'JPEG', quality=quality)
+            tmp_path = tmp.name
+
+        try:
+            # Extract DCT coefficients from 512x512 image
+            dct, qt = self.extract_dct(tmp_path, quality)
+        finally:
+            os.unlink(tmp_path)
+
+        # Ensure DCT is exactly 512x512
+        if dct.shape != (512, 512):
+            # Pad or crop to 512x512
+            dct_512 = np.zeros((512, 512), dtype=dct.dtype)
+            h, w = min(dct.shape[0], 512), min(dct.shape[1], 512)
+            dct_512[:h, :w] = dct[:h, :w]
+            dct = dct_512
 
         # Prepare inputs
-        # Image
-        im_tensor = self.transform(im).unsqueeze(0).to(self.device)
+        # Image (512x512)
+        im_tensor = self.transform(im_512).unsqueeze(0).to(self.device)
 
         # DCT coefficients (clip to [0, 20] and convert to integer indices for embedding)
         # Shape should be [B, H, W] for embedding layer
@@ -181,15 +206,19 @@ class DTDPredictor:
         # Forward pass
         output = self.model(im_tensor, dct_tensor, qt_tensor)
 
-        # Get prediction mask
+        # Get prediction mask (512x512)
         pred_mask = output.argmax(1).squeeze().cpu().numpy()
 
-        # Create heatmap overlay
-        heatmap = self.create_heatmap(im_np, pred_mask)
+        # Resize mask back to original size
+        pred_mask_resized = cv2.resize(pred_mask.astype(np.uint8), (orig_w, orig_h),
+                                       interpolation=cv2.INTER_NEAREST)
+
+        # Create heatmap overlay on original size
+        heatmap = self.create_heatmap(im_orig_np, pred_mask_resized)
 
         return {
-            'original': im_np,
-            'mask': (pred_mask * 255).astype(np.uint8),
+            'original': im_orig_np,
+            'mask': (pred_mask_resized * 255).astype(np.uint8),
             'heatmap': heatmap
         }
 
