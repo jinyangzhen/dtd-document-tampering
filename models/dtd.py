@@ -12,11 +12,16 @@ import pickle
 import tempfile
 from PIL import Image
 from scipy.fftpack import dct
-from models import fix_imports  # Apply compatibility fixes
-from models import patch_gelu
-from models import patch_droppath
-from models.dtd import seg_dtd
 import torchvision.transforms as transforms
+
+# Add models directory to path to avoid circular imports
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'models'))
+
+# Import compatibility fixes and model
+import fix_imports
+import patch_gelu
+import patch_droppath
+from dtd import seg_dtd
 
 class DTDPredictor:
     def __init__(self, checkpoint_path='checkpoints/dtd_doctamper.pth', device='cpu'):
