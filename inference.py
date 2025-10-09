@@ -169,7 +169,8 @@ class DTDPredictor:
         im_tensor = self.transform(im).unsqueeze(0).to(self.device)
 
         # DCT coefficients (clip to [0, 20] and convert to integer indices for embedding)
-        dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20).astype(np.int64)).unsqueeze(0).unsqueeze(0).long().to(self.device)
+        # Shape should be [B, H, W] for embedding layer
+        dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20).astype(np.int64)).unsqueeze(0).long().to(self.device)
 
         # Quantization table
         qt_indices = []
