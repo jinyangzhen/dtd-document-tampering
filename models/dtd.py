@@ -18,7 +18,7 @@ import torchvision.transforms as transforms
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'models'))
 
 # Import compatibility fixes and model
-import fix_imports
+from . import fix_imports
 import patch_gelu
 import patch_droppath
 from dtd import seg_dtd
