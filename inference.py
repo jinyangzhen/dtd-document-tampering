@@ -83,6 +83,7 @@ class DTDPredictor:
     def extract_dct(self, image_path, quality=90):
         """
         Extract DCT coefficients using scipy (alternative to jpegio)
+        Uses Y channel from YCbCr like actual JPEG compression
 
         Args:
             image_path: Path to image
@@ -91,21 +92,26 @@ class DTDPredictor:
         Returns:
             DCT coefficients and quantization table
         """
-        # Load image as grayscale
-        im = Image.open(image_path).convert('L')
-        im_np = np.array(im).astype(np.float32)
+        # Load image as RGB
+        im = Image.open(image_path).convert('RGB')
+        im_np = np.array(im)
 
-        # Apply 2D DCT in 8x8 blocks
-        h, w = im_np.shape
+        # Convert RGB to YCbCr and extract Y channel (luminance)
+        # This matches what JPEG compression does
+        im_ycbcr = cv2.cvtColor(im_np, cv2.COLOR_RGB2YCrCb)
+        y_channel = im_ycbcr[:, :, 0].astype(np.float32) - 128  # Center around 0
+
+        # Apply 2D DCT in 8x8 blocks (align to 8x8 grid)
+        h, w = y_channel.shape
         h = (h // 8) * 8
         w = (w // 8) * 8
-        im_np = im_np[:h, :w]
+        y_channel = y_channel[:h, :w]
 
         # Compute DCT for each 8x8 block
-        dct_coeffs = np.zeros_like(im_np)
+        dct_coeffs = np.zeros_like(y_channel)
         for i in range(0, h, 8):
             for j in range(0, w, 8):
-                block = im_np[i:i+8, j:j+8]
+                block = y_channel[i:i+8, j:j+8]
                 dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
                 dct_coeffs[i:i+8, j:j+8] = dct_block
 
