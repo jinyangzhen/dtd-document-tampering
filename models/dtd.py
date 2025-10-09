@@ -1,244 +1,374 @@
-"""
-DTD DocTamper Inference Module
-Simplified for Gradio deployment on Hugging Face
-Uses scipy DCT as alternative to jpegio (which has compilation issues)
-"""
 import os
-import sys
+# Import compatibility fixes - handle both relative and absolute imports
+try:
+    from . import fix_imports
+except ImportError:
+    import fix_imports
+
 import cv2
+import lmdb
 import torch
+# import jpegio  # Removed - using scipy instead
 import numpy as np
+import torch.nn as nn
+import gc
+import math
+import time
+import copy
+import logging
+import torch.optim as optim
+import torch.distributed as dist
+import random
 import pickle
-import tempfile
+import six
+from glob import glob
 from PIL import Image
-from scipy.fftpack import dct
-import torchvision.transforms as transforms
+from tqdm import tqdm
+from torch.autograd import Variable
+from torch.cuda.amp import autocast
+import segmentation_models_pytorch as smp
+from torch.utils.data import Dataset, DataLoader
+from torch.cuda.amp import autocast, GradScaler#need pytorch>1.6
+# from losses import DiceLoss,FocalLoss,SoftCrossEntropyLoss,LovaszLoss  # Only needed for training
 
-# Add models directory to path to avoid circular imports
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'models'))
+# Import models - handle both relative and absolute imports
+try:
+    from models.fph import FPH
+    from models.swins import *
+except ImportError:
+    from fph import FPH
+    from swins import *
 
-# Import compatibility fixes and model
-from . import fix_imports
-import patch_gelu
-import patch_droppath
-from dtd import seg_dtd
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+import torchvision
+import torch.nn.functional as F
+try:
+    from timm.models.layers import trunc_normal_, DropPath
+except ImportError:
+    from timm.layers import trunc_normal_, DropPath
+from functools import partial
+from segmentation_models_pytorch.base import modules as md
+from typing import Optional, Union, List
+from segmentation_models_pytorch.base import SegmentationModel
 
-class DTDPredictor:
-    def __init__(self, checkpoint_path='checkpoints/dtd_doctamper.pth', device='cpu'):
-        """
-        Initialize DTD model for inference
+# Custom GELU for compatibility
+class GELU(nn.Module):
+    def forward(self, x):
+        return F.gelu(x)
 
-        Args:
-            checkpoint_path: Path to model checkpoint
-            device: Device to use ('cpu', 'cuda', or 'auto')
-        """
-        # Auto-detect device
-        if device == 'auto':
-            if torch.cuda.is_available():
-                self.device = 'cuda'
-            else:
-                self.device = 'cpu'
+class LayerNorm(nn.Module):
+    def __init__(self, normalized_shape, eps=1e-6, data_format="channels_last"):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(normalized_shape))
+        self.bias = nn.Parameter(torch.zeros(normalized_shape))
+        self.eps = eps
+        self.data_format = data_format
+        if self.data_format not in ["channels_last", "channels_first"]:
+            raise NotImplementedError
+        self.normalized_shape = (normalized_shape, )
+
+    def forward(self, x):
+        if self.data_format == "channels_last":
+            return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
+        elif self.data_format == "channels_first":
+            u = x.mean(1, keepdim=True)
+            s = (x - u).pow(2).mean(1, keepdim=True)
+            x = (x - u) / torch.sqrt(s + self.eps)
+            x = self.weight[:, None, None] * x + self.bias[:, None, None]
+            return x
+
+class SCSEModule(nn.Module):
+    def __init__(self, in_channels, reduction=16):
+        super().__init__()
+        self.cSE = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(in_channels, in_channels // reduction, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(in_channels // reduction, in_channels, 1),
+            nn.Sigmoid(),
+        )
+        self.sSE = nn.Sequential(nn.Conv2d(in_channels, 1, 1), nn.Sigmoid())
+
+    def forward(self, x):
+        return x * self.cSE(x) + x * self.sSE(x)
+
+class ConvBlock(nn.Module):
+    def __init__(self, dim, drop_path=0., layer_scale_init_value=1e-6):
+        super().__init__()
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        self.norm = LayerNorm(dim, eps=1e-6)
+        self.pwconv1 = nn.Linear(dim, 4 * dim)
+        self.act = GELU()
+        self.pwconv2 = nn.Linear(4 * dim, dim)
+        self.gamma = nn.Parameter(layer_scale_init_value * torch.ones((dim)), requires_grad=True) if layer_scale_init_value > 0 else None
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+
+    def forward(self, x):
+        ipt = x
+        x = self.dwconv(x)
+        x = x.permute(0, 2, 3, 1)
+        x = self.norm(x)
+        x = self.pwconv1(x)
+        x = self.act(x)
+        x = self.pwconv2(x)
+        if self.gamma is not None:
+            x = self.gamma * x
+        x = x.permute(0, 3, 1, 2)
+        x = ipt + self.drop_path(x)
+        return x
+
+class AddCoords(nn.Module):
+    def __init__(self, with_r=True):
+        super().__init__()
+        self.with_r = with_r
+    def forward(self, input_tensor):
+        batch_size, _, x_dim, y_dim = input_tensor.size()
+        xx_c, yy_c = torch.meshgrid(torch.arange(x_dim,dtype=input_tensor.dtype), torch.arange(y_dim,dtype=input_tensor.dtype))
+        xx_c = xx_c.to(input_tensor.device) / (x_dim - 1) * 2 - 1
+        yy_c = yy_c.to(input_tensor.device) / (y_dim - 1) * 2 - 1
+        xx_c = xx_c.expand(batch_size,1,x_dim,y_dim)
+        yy_c = yy_c.expand(batch_size,1,x_dim,y_dim)
+        ret = torch.cat((input_tensor,xx_c,yy_c), dim=1)
+        if self.with_r:
+            rr = torch.sqrt(torch.pow(xx_c - 0.5, 2) + torch.pow(yy_c - 0.5, 2))
+            ret = torch.cat([ret, rr], dim=1)
+        return ret
+
+class VPH(nn.Module):
+    def __init__(self, dims=[96, 192], drop_path_rate=0.4, layer_scale_init_value=1e-6):
+        super().__init__()
+        dp_rates=[x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
+        self.downsample_layers = nn.ModuleList([nn.Sequential(nn.Conv2d(6, dims[0], kernel_size=4, stride=4), LayerNorm(dims[0], eps=1e-6, data_format="channels_first")), nn.Sequential(LayerNorm(dims[1], eps=1e-6, data_format="channels_first"),nn.Conv2d(dims[1], dims[2], kernel_size=2, stride=2))])
+        self.stages = nn.ModuleList([nn.Sequential(*[ConvBlock(dim=dims[0], drop_path=dp_rates[j],layer_scale_init_value=layer_scale_init_value) for j in range(3)]), nn.Sequential(*[ConvBlock(dim=dims[1], drop_path=dp_rates[3 + j],layer_scale_init_value=layer_scale_init_value) for j in range(3)])])
+        self.apply(self._init_weights)
+
+    def initnorm(self):
+        norm_layer = partial(LayerNorm, eps=1e-6, data_format="channels_first")
+        for i_layer in range(4):
+            layer = norm_layer(self.dims[i_layer])
+            layer_name = f'norm{i_layer}'
+            self.add_module(layer_name, layer)
+
+    def _init_weights(self, m):
+        if isinstance(m, (nn.Conv2d, nn.Linear)):
+            trunc_normal_(m.weight, std=.02)
+            nn.init.constant_(m.bias, 0)
+
+    def init_weights(self, pretrained=None):
+        def _init_weights(m):
+            if isinstance(m, nn.Linear):
+                trunc_normal_(m.weight, std=.02)
+                if isinstance(m, nn.Linear) and m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.constant_(m.bias, 0)
+                nn.init.constant_(m.weight, 1.0)
+        self.apply(_init_weights)
+
+    def forward(self, x):
+        outs = []
+        x = self.stages[0](self.downsample_layers[0](x))
+        outs = [self.norm0(x)]
+        x = self.stages[1](self.downsample_layers[1](x))
+        outs.append(self.norm1(x))
+        return outs
+
+class SegmentationHead(nn.Sequential):
+    def __init__(self, in_channels, out_channels, kernel_size=3, activation=None, upsampling=1):
+        upsampling = nn.UpsamplingBilinear2d(scale_factor=upsampling) if upsampling > 1 else nn.Identity()
+        conv2d = nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, padding=kernel_size // 2)
+        activation = md.Activation(activation)
+        super().__init__(conv2d, upsampling, activation)
+
+class DecoderBlock(nn.Module):
+    def __init__(self,cin,cadd,cout,):
+        super().__init__()
+        self.cin = (cin + cadd)
+        self.cout = cout
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(self.cin, self.cout, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(self.cout),
+            nn.ReLU(inplace=True)
+        )
+        self.conv2 = nn.Sequential(
+            nn.Conv2d(self.cout, self.cout, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(self.cout),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x1, x2=None):
+        x1 = F.interpolate(x1, scale_factor=2.0, mode="nearest")
+        if x2 is not None:
+            x1 = torch.cat([x1, x2], dim=1)
+        x1 = self.conv1(x1[:,:self.cin])
+        x1 = self.conv2(x1)
+        return x1
+
+class ConvBNReLU(nn.Module):
+    def __init__(self,in_c,out_c,ks,stride=1,norm=True,res=False):
+        super(ConvBNReLU, self).__init__()
+        if norm:
+            self.conv = nn.Sequential(nn.Conv2d(in_c, out_c, kernel_size=ks, padding = ks//2, stride=stride,bias=False),nn.BatchNorm2d(out_c),nn.ReLU(True))
         else:
-            self.device = device
+            self.conv = nn.Conv2d(in_c, out_c, kernel_size=ks, padding = ks//2, stride=stride,bias=False)
+        self.res = res
+    def forward(self,x):
+        if self.res:
+            return (x + self.conv(x))
+        else:
+            return self.conv(x)
 
-        print(f'Using device: {self.device}')
+class FUSE1(nn.Module):
+    def __init__(self,in_channels_list=(96,192,384,768)):
+        super(FUSE1, self).__init__()
+        self.c31 = ConvBNReLU(in_channels_list[2],in_channels_list[2],1)
+        self.c32 = ConvBNReLU(in_channels_list[3],in_channels_list[2],1)
+        self.c33 = ConvBNReLU(in_channels_list[2],in_channels_list[2],3)
 
-        # Load QT table
-        with open('checkpoints/qt_table.pk', 'rb') as fpk:
-            pks = pickle.load(fpk)
-        self.pks = {}
-        for k, v in pks.items():
-            self.pks[k] = torch.LongTensor(v)
+        self.c21 = ConvBNReLU(in_channels_list[1],in_channels_list[1],1)
+        self.c22 = ConvBNReLU(in_channels_list[2],in_channels_list[1],1)
+        self.c23 = ConvBNReLU(in_channels_list[1],in_channels_list[1],3)
 
-        # Image transforms
-        self.transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.485, 0.455, 0.406),
-                               std=(0.229, 0.224, 0.225))
-        ])
+        self.c11 = ConvBNReLU(in_channels_list[0],in_channels_list[0],1)
+        self.c12 = ConvBNReLU(in_channels_list[1],in_channels_list[0],1)
+        self.c13 = ConvBNReLU(in_channels_list[0],in_channels_list[0],3)
 
-        # Load model
-        self.model = seg_dtd('', 2, device=self.device)
+    def forward(self,x):
+        x,x1,x2,x3 = x
+        h,w = x2.shape[-2:]
+        x2 = self.c33(F.interpolate(self.c32(x3),size=(h,w))+self.c31(x2))
+        h,w = x1.shape[-2:]
+        x1 = self.c23(F.interpolate(self.c22(x2),size=(h,w))+self.c21(x1))
+        h,w = x.shape[-2:]
+        x = self.c13(F.interpolate(self.c12(x1),size=(h,w))+self.c11(x))
+        return x,x1,x2,x3
+
+class FUSE2(nn.Module):
+    def __init__(self,in_channels_list=(96,192,384)):
+        super(FUSE2, self).__init__()
+
+        self.c21 = ConvBNReLU(in_channels_list[1],in_channels_list[1],1)
+        self.c22 = ConvBNReLU(in_channels_list[2],in_channels_list[1],1)
+        self.c23 = ConvBNReLU(in_channels_list[1],in_channels_list[1],3)
+
+        self.c11 = ConvBNReLU(in_channels_list[0],in_channels_list[0],1)
+        self.c12 = ConvBNReLU(in_channels_list[1],in_channels_list[0],1)
+        self.c13 = ConvBNReLU(in_channels_list[0],in_channels_list[0],3)
+
+    def forward(self,x):
+        x,x1,x2 = x
+        h,w = x1.shape[-2:]
+        x1 = self.c23(F.interpolate(self.c22(x2),size=(h,w),mode='bilinear',align_corners=True)+self.c21(x1))
+        h,w = x.shape[-2:]
+        x = self.c13(F.interpolate(self.c12(x1),size=(h,w),mode='bilinear',align_corners=True)+self.c11(x))
+        return x,x1,x2
+
+class FUSE3(nn.Module):
+    def __init__(self,in_channels_list=(96,192)):
+        super(FUSE3, self).__init__()
+
+        self.c11 = ConvBNReLU(in_channels_list[0],in_channels_list[0],1)
+        self.c12 = ConvBNReLU(in_channels_list[1],in_channels_list[0],1)
+        self.c13 = ConvBNReLU(in_channels_list[0],in_channels_list[0],3)
+
+    def forward(self,x):
+        x,x1 = x
+        h,w = x.shape[-2:]
+        x = self.c13(F.interpolate(self.c12(x1),size=(h,w),mode='bilinear',align_corners=True)+self.c11(x))
+        return x,x1
+
+class MID(nn.Module):
+    def __init__(self, encoder_channels, decoder_channels):
+        super().__init__()
+        encoder_channels = encoder_channels[1:][::-1]
+        self.in_channels = [encoder_channels[0]] + list(decoder_channels[:-1])
+        self.add_channels = list(encoder_channels[1:]) + [96]
+        self.out_channels = decoder_channels
+        self.fuse1 = FUSE1()
+        self.fuse2 = FUSE2()
+        self.fuse3 = FUSE3()
+        decoder_convs = {}
+        for layer_idx in range(len(self.in_channels) - 1):
+            for depth_idx in range(layer_idx + 1):
+                if depth_idx == 0:
+                    in_ch = self.in_channels[layer_idx]
+                    skip_ch = self.add_channels[layer_idx] * (layer_idx + 1)
+                    out_ch = self.out_channels[layer_idx]
+                else:
+                    out_ch = self.add_channels[layer_idx]
+                    skip_ch = self.add_channels[layer_idx] * (layer_idx + 1 - depth_idx)
+                    in_ch = self.add_channels[layer_idx - 1]
+                decoder_convs[f"x_{depth_idx}_{layer_idx}"] = DecoderBlock(in_ch, skip_ch, out_ch)
+        decoder_convs[f"x_{0}_{len(self.in_channels)-1}"] = DecoderBlock(self.in_channels[-1], 0, self.out_channels[-1])
+        self.decoder_convs = nn.ModuleDict(decoder_convs)
+
+    def forward(self, *features):
+        decoder_features = {}
+        features = self.fuse1(features)[::-1]
+        decoder_features["x_0_0"] = self.decoder_convs["x_0_0"](features[0],features[1])
+        decoder_features["x_1_1"] = self.decoder_convs["x_1_1"](features[1],features[2])
+        decoder_features["x_2_2"] = self.decoder_convs["x_2_2"](features[2],features[3])
+        decoder_features["x_2_2"], decoder_features["x_1_1"], decoder_features["x_0_0"] = self.fuse2((decoder_features["x_2_2"], decoder_features["x_1_1"], decoder_features["x_0_0"]))
+        decoder_features["x_0_1"] = self.decoder_convs["x_0_1"](decoder_features["x_0_0"], torch.cat((decoder_features["x_1_1"], features[2]),1))
+        decoder_features["x_1_2"] = self.decoder_convs["x_1_2"](decoder_features["x_1_1"], torch.cat((decoder_features["x_2_2"], features[3]),1))
+        decoder_features["x_1_2"], decoder_features["x_0_1"] = self.fuse3((decoder_features["x_1_2"], decoder_features["x_0_1"]))
+        decoder_features["x_0_2"] = self.decoder_convs["x_0_2"](decoder_features["x_0_1"], torch.cat((decoder_features["x_1_2"], decoder_features["x_2_2"], features[3]),1))
+        return self.decoder_convs["x_0_3"](torch.cat((decoder_features["x_0_2"], decoder_features["x_1_2"], decoder_features["x_2_2"]),1))
+
+
+class DTD(SegmentationModel):
+    def __init__(self, encoder_name = "resnet18", decoder_channels = (384, 192, 96, 64), classes = 1, device='cpu'):
+        super().__init__()
+        # Load models with proper device mapping
+        import os
+        import sys
+        # Create module alias for loading old checkpoints
+        sys.modules['dtd'] = sys.modules['models.dtd']
+        sys.modules['fph'] = sys.modules['models.fph']
+        sys.modules['swins'] = sys.modules['models.swins']
+
+        model_dir = os.path.dirname(os.path.abspath(__file__))
+        vph_path = os.path.join(model_dir, '..', 'checkpoints', 'vph_imagenet.pt')
+        swin_path = os.path.join(model_dir, '..', 'checkpoints', 'swin_imagenet.pt')
+
+        if device == 'mps':
+            self.vph = torch.load(vph_path, map_location=torch.device('cpu'))
+            self.swin = torch.load(swin_path, map_location=torch.device('cpu'))
+        else:
+            self.vph = torch.load(vph_path, map_location=device)
+            self.swin = torch.load(swin_path, map_location=device)
+        self.fph = FPH()
+        self.decoder = MID(encoder_channels=(96, 192, 384, 768), decoder_channels=decoder_channels)
+        self.segmentation_head = SegmentationHead(in_channels=decoder_channels[-1], out_channels=classes, upsampling=2.0)
+        self.addcoords = AddCoords()
+        self.FU = nn.Sequential(SCSEModule(448),nn.Conv2d(448,192,3,1,1),nn.BatchNorm2d(192),nn.ReLU(True))
+        self.classification_head = None
+        self.initialize()
+
+    def forward(self,x,dct,qt):
+        features = self.vph(self.addcoords(x))
+        features[1] = self.FU(torch.cat((features[1],self.fph(dct,qt)),1))
+        rst = self.swin[0](features[1].flatten(2).transpose(1,2).contiguous())
+        N,L,C = rst.shape
+        H = W = int(L**(1/2))
+        features.append(self.vph.norm2(rst.transpose(1,2).contiguous().view(N,C,H,W)))
+        features.append(self.vph.norm3(self.swin[2](self.swin[1](rst)).transpose(1,2).contiguous().view(N,C*2,H//2,W//2)))
+        decoder_output = self.decoder(*features)
+        return self.segmentation_head(decoder_output)
+
+class seg_dtd(nn.Module):
+    def __init__(self, model_name='resnet18', n_class=1, device='cpu'):
+        super().__init__()
+        self.model = DTD(encoder_name=model_name, classes=n_class, device=device)
+        self.device = device
+
+    def forward(self, x, dct, qt):
+        # Use autocast only for CUDA, not for MPS
         if self.device == 'cuda':
-            self.model = self.model.cuda()
-        self.model = self.model.to(self.device)
-
-        # Load checkpoint
-        ckpt = torch.load(checkpoint_path, map_location='cpu')
-        state_dict = ckpt['state_dict']
-
-        # Remove 'module.' prefix if present
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            if k.startswith('module.'):
-                new_state_dict[k[7:]] = v
-            else:
-                new_state_dict[k] = v
-
-        self.model.load_state_dict(new_state_dict)
-        self.model.eval()
-
-        print('Model loaded successfully!')
-
-    def extract_dct(self, image_path, quality=90):
-        """
-        Extract DCT coefficients using scipy (alternative to jpegio)
-
-        Args:
-            image_path: Path to image
-            quality: JPEG quality (used for QT approximation)
-
-        Returns:
-            DCT coefficients and quantization table
-        """
-        # Load image as grayscale
-        im = Image.open(image_path).convert('L')
-        im_np = np.array(im).astype(np.float32)
-
-        # Apply 2D DCT in 8x8 blocks
-        h, w = im_np.shape
-        h = (h // 8) * 8
-        w = (w // 8) * 8
-        im_np = im_np[:h, :w]
-
-        # Compute DCT for each 8x8 block
-        dct_coeffs = np.zeros_like(im_np)
-        for i in range(0, h, 8):
-            for j in range(0, w, 8):
-                block = im_np[i:i+8, j:j+8]
-                dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
-                dct_coeffs[i:i+8, j:j+8] = dct_block
-
-        # Generate standard JPEG quantization table for given quality
-        qt = self.jpeg_quantization_table(quality)
-
-        return dct_coeffs, qt
-
-    def jpeg_quantization_table(self, quality):
-        """
-        Generate standard JPEG quantization table for given quality
-
-        Args:
-            quality: JPEG quality (1-100)
-
-        Returns:
-            Flattened quantization table (64 values)
-        """
-        # Standard JPEG luminance quantization table (quality 50)
-        base_table = np.array([
-            16, 11, 10, 16, 24, 40, 51, 61,
-            12, 12, 14, 19, 26, 58, 60, 55,
-            14, 13, 16, 24, 40, 57, 69, 56,
-            14, 17, 22, 29, 51, 87, 80, 62,
-            18, 22, 37, 56, 68, 109, 103, 77,
-            24, 35, 55, 64, 81, 104, 113, 92,
-            49, 64, 78, 87, 103, 121, 120, 101,
-            72, 92, 95, 98, 112, 100, 103, 99
-        ])
-
-        # Scale based on quality
-        if quality < 50:
-            scale = 5000 / quality
+            with autocast():
+                x = self.model(x, dct, qt)
         else:
-            scale = 200 - 2 * quality
+            x = self.model(x, dct, qt)
+        return x
 
-        qt = np.floor((base_table * scale + 50) / 100)
-        qt = np.clip(qt, 1, 255)
-
-        return qt.astype(int)
-
-    @torch.no_grad()
-    def predict(self, image_path, quality=90):
-        """
-        Predict tampering mask for input image
-
-        Args:
-            image_path: Path to input JPEG image
-            quality: JPEG quality for DCT extraction
-
-        Returns:
-            Dictionary containing:
-                - original: Original image (numpy array)
-                - mask: Binary tampering mask (numpy array)
-                - heatmap: Colorized heatmap overlay
-        """
-        # Load original image
-        im_orig = Image.open(image_path).convert('RGB')
-        im_orig_np = np.array(im_orig)
-        orig_h, orig_w = im_orig_np.shape[:2]
-
-        # Resize to 512x512 for model (DTD expects this size)
-        im_512 = im_orig.resize((512, 512), Image.BILINEAR)
-
-        # Save resized image temporarily for DCT extraction
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
-            im_512.save(tmp, 'JPEG', quality=quality)
-            tmp_path = tmp.name
-
-        try:
-            # Extract DCT coefficients from 512x512 image
-            dct, qt = self.extract_dct(tmp_path, quality)
-        finally:
-            os.unlink(tmp_path)
-
-        # Ensure DCT is exactly 512x512
-        if dct.shape != (512, 512):
-            # Pad or crop to 512x512
-            dct_512 = np.zeros((512, 512), dtype=dct.dtype)
-            h, w = min(dct.shape[0], 512), min(dct.shape[1], 512)
-            dct_512[:h, :w] = dct[:h, :w]
-            dct = dct_512
-
-        # Prepare inputs
-        # Image (512x512)
-        im_tensor = self.transform(im_512).unsqueeze(0).to(self.device)
-
-        # DCT coefficients (clip to [0, 20] and convert to integer indices for embedding)
-        # Shape should be [B, H, W] for embedding layer
-        dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20).astype(np.int64)).unsqueeze(0).long().to(self.device)
-
-        # Quantization table - use actual QT values reshaped to [B, 1, 8, 8]
-        # This matches the working infer_doctamper.py implementation
-        qt_flat = qt.flatten()[:64]  # Get first 64 values from QT
-        qt_tensor = torch.LongTensor(qt_flat).unsqueeze(0).to(self.device)
-        qt_tensor = qt_tensor.reshape(1, 1, 8, 8)  # Reshape to [B, 1, 8, 8]
-
-        # Forward pass
-        output = self.model(im_tensor, dct_tensor, qt_tensor)
-
-        # Get prediction mask (512x512)
-        pred_mask = output.argmax(1).squeeze().cpu().numpy()
-
-        # Resize mask back to original size
-        pred_mask_resized = cv2.resize(pred_mask.astype(np.uint8), (orig_w, orig_h),
-                                       interpolation=cv2.INTER_NEAREST)
-
-        # Create heatmap overlay on original size
-        heatmap = self.create_heatmap(im_orig_np, pred_mask_resized)
-
-        return {
-            'original': im_orig_np,
-            'mask': (pred_mask_resized * 255).astype(np.uint8),
-            'heatmap': heatmap
-        }
-
-    def create_heatmap(self, image, mask):
-        """
-        Create colorized heatmap overlay
-
-        Args:
-            image: Original image (numpy array)
-            mask: Binary mask (numpy array)
-
-        Returns:
-            Heatmap overlay (numpy array)
-        """
-        # Create colored mask
-        colored_mask = np.zeros_like(image)
-        colored_mask[mask == 1] = [255, 0, 0]  # Red for tampered regions
-
-        # Blend with original image
-        alpha = 0.5
-        heatmap = cv2.addWeighted(image, 1 - alpha, colored_mask, alpha, 0)
-
-        return heatmap
