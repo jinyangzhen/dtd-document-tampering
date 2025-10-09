@@ -1,16 +1,17 @@
 """
 DTD DocTamper Inference Module
 Simplified for Gradio deployment on Hugging Face
+Uses scipy DCT as alternative to jpegio (which has compilation issues)
 """
 import os
 import sys
 import cv2
 import torch
-import jpegio
 import numpy as np
 import pickle
 import tempfile
 from PIL import Image
+from scipy.fftpack import dct
 from models import fix_imports  # Apply compatibility fixes
 from models import patch_gelu
 from models import patch_droppath
@@ -76,37 +77,70 @@ class DTDPredictor:
 
     def extract_dct(self, image_path, quality=90):
         """
-        Extract DCT coefficients from JPEG image
+        Extract DCT coefficients using scipy (alternative to jpegio)
 
         Args:
-            image_path: Path to JPEG image
-            quality: JPEG quality for re-compression
+            image_path: Path to image
+            quality: JPEG quality (used for QT approximation)
 
         Returns:
             DCT coefficients and quantization table
         """
-        # Load image
-        im = Image.open(image_path).convert('RGB')
+        # Load image as grayscale
+        im = Image.open(image_path).convert('L')
+        im_np = np.array(im).astype(np.float32)
 
-        # Re-compress to JPEG with specified quality
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
-            im_gray = im.convert("L")
-            im_gray.save(tmp, "JPEG", quality=quality)
-            tmp_path = tmp.name
+        # Apply 2D DCT in 8x8 blocks
+        h, w = im_np.shape
+        h = (h // 8) * 8
+        w = (w // 8) * 8
+        im_np = im_np[:h, :w]
 
-        try:
-            # Read JPEG with jpegio
-            jpg = jpegio.read(tmp_path)
-            dct = jpg.coef_arrays[0].copy()
+        # Compute DCT for each 8x8 block
+        dct_coeffs = np.zeros_like(im_np)
+        for i in range(0, h, 8):
+            for j in range(0, w, 8):
+                block = im_np[i:i+8, j:j+8]
+                dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
+                dct_coeffs[i:i+8, j:j+8] = dct_block
 
-            # Get quantization table
-            qt = jpg.quant_tables[0]
-            qt_flat = qt.flatten()[:64]  # First 64 values
+        # Generate standard JPEG quantization table for given quality
+        qt = self.jpeg_quantization_table(quality)
 
-            return dct, qt_flat
-        finally:
-            # Clean up temp file
-            os.unlink(tmp_path)
+        return dct_coeffs, qt
+
+    def jpeg_quantization_table(self, quality):
+        """
+        Generate standard JPEG quantization table for given quality
+
+        Args:
+            quality: JPEG quality (1-100)
+
+        Returns:
+            Flattened quantization table (64 values)
+        """
+        # Standard JPEG luminance quantization table (quality 50)
+        base_table = np.array([
+            16, 11, 10, 16, 24, 40, 51, 61,
+            12, 12, 14, 19, 26, 58, 60, 55,
+            14, 13, 16, 24, 40, 57, 69, 56,
+            14, 17, 22, 29, 51, 87, 80, 62,
+            18, 22, 37, 56, 68, 109, 103, 77,
+            24, 35, 55, 64, 81, 104, 113, 92,
+            49, 64, 78, 87, 103, 121, 120, 101,
+            72, 92, 95, 98, 112, 100, 103, 99
+        ])
+
+        # Scale based on quality
+        if quality < 50:
+            scale = 5000 / quality
+        else:
+            scale = 200 - 2 * quality
+
+        qt = np.floor((base_table * scale + 50) / 100)
+        qt = np.clip(qt, 1, 255)
+
+        return qt.astype(int)
 
     @torch.no_grad()
     def predict(self, image_path, quality=90):
@@ -134,8 +168,8 @@ class DTDPredictor:
         # Image
         im_tensor = self.transform(im).unsqueeze(0).to(self.device)
 
-        # DCT coefficients (clip to [0, 20])
-        dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20)).unsqueeze(0).unsqueeze(0).float().to(self.device)
+        # DCT coefficients (clip to [0, 20] and convert to integer indices for embedding)
+        dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20).astype(np.int64)).unsqueeze(0).unsqueeze(0).long().to(self.device)
 
         # Quantization table
         qt_indices = []
