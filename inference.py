@@ -172,18 +172,11 @@ class DTDPredictor:
         # Shape should be [B, H, W] for embedding layer
         dct_tensor = torch.from_numpy(np.clip(np.abs(dct), 0, 20).astype(np.int64)).unsqueeze(0).long().to(self.device)
 
-        # Quantization table
-        qt_indices = []
-        for val in qt:
-            # Find closest match in quantization table
-            if val in self.pks:
-                qt_indices.append(val)
-            else:
-                # Find closest
-                closest = min(self.pks.keys(), key=lambda x: abs(x - val))
-                qt_indices.append(closest)
-
-        qt_tensor = torch.LongTensor(qt_indices[:64]).unsqueeze(0).to(self.device)
+        # Quantization table - use actual QT values reshaped to [B, 1, 8, 8]
+        # This matches the working infer_doctamper.py implementation
+        qt_flat = qt.flatten()[:64]  # Get first 64 values from QT
+        qt_tensor = torch.LongTensor(qt_flat).unsqueeze(0).to(self.device)
+        qt_tensor = qt_tensor.reshape(1, 1, 8, 8)  # Reshape to [B, 1, 8, 8]
 
         # Forward pass
         output = self.model(im_tensor, dct_tensor, qt_tensor)
