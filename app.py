@@ -1,7 +1,4 @@
-"""
-DTD DocTamper - Gradio Application
-Document Tampering Detection using DTD model
-"""
+
 import gradio as gr
 import numpy as np
 
@@ -13,7 +10,7 @@ from models.dtd import *
 from inference import DTDPredictor
 
 # Initialize predictor
-print("Loading DTD model...")
+print("Loading  model...")
 predictor = DTDPredictor(
     checkpoint_path='checkpoints/dtd_doctamper.pth',
     device='auto'
@@ -55,18 +52,17 @@ def predict_tampering(image, quality=90):
         os.unlink(tmp_path)
 
 # Create Gradio interface
-with gr.Blocks(title="DTD Document Tampering Detection") as demo:
+with gr.Blocks(title="Document Tampering Detection") as demo:
     gr.Markdown("""
-    # 🔍 DTD: Document Tampering Detection
+    # 🔍 Document Tampering Detection
 
-    Upload a document image to detect forged or tampered regions using the DTD (Document Tampering Detector) model.
+    Upload a document image to detect forged or tampered regions using Hedi model.
 
     **How it works:**
-    - The model analyzes JPEG compression artifacts (DCT coefficients)
+    - The model analyzes JPEG compression artifacts 
     - Red regions indicate potential tampering
     - Works best on JPEG images of documents
 
-    **Paper:** [Towards Robust Tampered Text Detection in Document Image](https://openaccess.thecvf.com/content/CVPR2023/papers/Qu_Towards_Robust_Tampered_Text_Detection_in_Document_Image_New_Dataset_CVPR_2023_paper.pdf)
     """)
 
     with gr.Row():
@@ -100,9 +96,7 @@ with gr.Blocks(title="DTD Document Tampering Detection") as demo:
     # Examples
     gr.Examples(
         examples=[
-            ["examples/carte.jpeg", 90],
             ["examples/TamperedPaystub.jpg", 90],
-            ["examples/Paystub.jpg", 90],
         ],
         inputs=[input_image, quality_slider],
         outputs=[output_original, output_mask, output_heatmap],
@@ -121,28 +115,12 @@ with gr.Blocks(title="DTD Document Tampering Detection") as demo:
     ---
     ### ℹ️ About
 
-    **DTD (Document Tampering Detector)** is a deep learning model designed to detect forged text in document images.
+    ** Document Tampering Detector** is a deep learning model designed to detect forged text in document images.
 
     **Features:**
     - Analyzes JPEG compression artifacts using DCT (Discrete Cosine Transform)
     - Detects copy-paste, splicing, and text manipulation
     - Works on scanned documents, photos of documents, and digital documents
-
-    **Citation:**
-    ```bibtex
-    @inproceedings{qu2023towards,
-      title={Towards Robust Tampered Text Detection in Document Image: New Dataset and New Solution},
-      author={Qu, Chenfan and Liu, Chongyu and Liu, Yuliang and Chen, Xinhong and Peng, Dezhi and Guo, Fengjun and Jin, Lianwen},
-      booktitle={CVPR},
-      year={2023}
-    }
-    ```
-
-    **Model Architecture:**
-    - Backbone: VPH (Vision Pyramid Hybrid) + Swin Transformer
-    - Decoder: Multi-scale Iterative Decoder (MID)
-    - Input: RGB image + DCT coefficients + Quantization tables
-    - Output: Binary segmentation mask
 
     **Limitations:**
     - Requires JPEG images for DCT analysis
