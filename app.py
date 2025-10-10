@@ -6,6 +6,7 @@ import numpy as np
 from models.swins import *
 from models.fph import *
 from models.dtd import *
+from huggingface_hub import hf_hub_download
 
 from inference import DTDPredictor
 
