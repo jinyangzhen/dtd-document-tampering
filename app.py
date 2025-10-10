@@ -1,6 +1,7 @@
 
 import gradio as gr
 import numpy as np
+import os
 
 # Import all classes needed by checkpoints (must be in __main__ namespace)
 from models.swins import *
@@ -12,6 +13,7 @@ from inference import DTDPredictor
 
 # Initialize predictor
 print("Loading  model...")
+hf_token = os.environ.get("HF_TOKEN")
 
 
 model_path = hf_hub_download(
