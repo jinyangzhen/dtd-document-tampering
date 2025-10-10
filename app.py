@@ -11,8 +11,17 @@ from inference import DTDPredictor
 
 # Initialize predictor
 print("Loading  model...")
+
+
+model_path = hf_hub_download(
+    repo_id="Askhedi/Document_tampering",
+    filename="doctamper.pth",
+    token=hf_token,
+    cache_dir="./model_cache"
+)
+
 predictor = DTDPredictor(
-    checkpoint_path='checkpoints/dtd_doctamper.pth',
+    checkpoint_path=model_path,
     device='auto'
 )
 print("Model loaded!")
