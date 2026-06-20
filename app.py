@@ -1,30 +1,18 @@
 
 import gradio as gr
 import numpy as np
-import os
 
 # Import all classes needed by checkpoints (must be in __main__ namespace)
 from models.swins import *
 from models.fph import *
 from models.dtd import *
-from huggingface_hub import hf_hub_download
 
 from inference import DTDPredictor
 
-# Initialize predictor
-print("Loading  model...")
-hf_token = os.environ.get("HF_TOKEN")
-
-
-model_path = hf_hub_download(
-    repo_id="Askhedi/Document_tampering",
-    filename="doctamper.pth",
-    token=hf_token,
-    cache_dir="./model_cache"
-)
+print("Loading model...")
 
 predictor = DTDPredictor(
-    checkpoint_path=model_path,
+    checkpoint_path='checkpoints/dtd_doctamper.pth',
     device='auto'
 )
 print("Model loaded!")
